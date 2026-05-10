@@ -62,6 +62,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE calling upsertDonor so getDonorStats sees this transaction
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -80,7 +85,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: mondayItemId || 0, email: resolvedEmail })
+        .set({ mondayTxItemId: mondayItemId || 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Processed ${tx.transactionId} for ${resolvedEmail} (${tx.isRecurring ? 'recurring' : 'one-time'}, mondayItem=${mondayItemId})`);
@@ -124,6 +129,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -142,7 +152,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Marked/Created Pending: ${resolvedEmail} (tx: ${tx.transactionId})`);
@@ -186,6 +196,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -204,7 +219,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Logged failed one-time in Monday: ${resolvedEmail} (tx: ${tx.transactionId})`);
