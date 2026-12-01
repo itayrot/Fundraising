@@ -128,6 +128,46 @@ export function getSubscription(id: string): Promise<PayPalSubscription> {
   return paypalGet<PayPalSubscription>(`/v1/billing/subscriptions/${encodeURIComponent(id)}`);
 }
 
+// ── Webhooks ────────────────────────────────────────────────────────────────────
+
+export async function paypalPost<T>(path: string, body: string): Promise<T> {
+  const token = await getAccessToken();
+  const res = await fetch(`${BASE()}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body,
+  });
+  const json = (await res.json()) as T & { name?: string; message?: string };
+  if (!res.ok) throw new Error(`PayPal POST ${path} failed: HTTP ${res.status} ${json.name ?? ''} ${json.message ?? ''}`);
+  return json;
+}
+
+/**
+ * Verifies a webhook delivery with PayPal's verify-webhook-signature API.
+ * The raw request body is embedded as-is so the signed bytes are not re-serialized.
+ */
+export async function verifyWebhookSignature(
+  headers: Record<string, string | string[] | undefined>,
+  rawBody: string,
+): Promise<boolean> {
+  const webhookId = process.env.PAYPAL_WEBHOOK_ID;
+  if (!webhookId) throw new Error('PAYPAL_WEBHOOK_ID is not set');
+  const h = (name: string) => {
+    const v = headers[name];
+    return Array.isArray(v) ? v[0] : v ?? '';
+  };
+  const body =
+    `{"auth_algo":${JSON.stringify(h('paypal-auth-algo'))},` +
+    `"cert_url":${JSON.stringify(h('paypal-cert-url'))},` +
+    `"transmission_id":${JSON.stringify(h('paypal-transmission-id'))},` +
+    `"transmission_sig":${JSON.stringify(h('paypal-transmission-sig'))},` +
+    `"transmission_time":${JSON.stringify(h('paypal-transmission-time'))},` +
+    `"webhook_id":${JSON.stringify(webhookId)},` +
+    `"webhook_event":${rawBody}}`;
+  const json = await paypalPost<{ verification_status?: string }>('/v1/notifications/verify-webhook-signature', body);
+  return json.verification_status === 'SUCCESS';
+}
+
 // ── Classification ──────────────────────────────────────────────────────────────
 
 export type Classification =
