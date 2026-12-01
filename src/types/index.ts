@@ -1,6 +1,6 @@
 export type TransactionStatus = 'succeeded' | 'failed' | 'refunded';
 export type DonorStatus = 'active' | 'pending' | 'inactive';
-export type Currency = 'ILS' | 'USD' | 'EUR' | 'GBP';
+export type Currency = 'ILS' | 'USD' | 'EUR' | 'GBP' | 'CAD';
 export type Platform = 'hyp' | 'paypal' | 'cardcom';
 
 export interface NormalizedTransaction {

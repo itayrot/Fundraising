@@ -13,6 +13,7 @@
     "job:verify-status": "tsx src/jobs/verify-status.ts",
     "job:poll-hyp": "tsx src/jobs/poll-hyp.ts",
     "job:reconcile": "tsx src/jobs/reconcile-donors.ts",
+    "job:poll-paypal": "tsx src/jobs/poll-paypal.ts",
     "script:fix-noemail": "tsx scripts/fix-noemail-transactions.ts",
     "script:import-registry": "tsx scripts/import-customer-registry.ts",
     "script:backfill": "tsx scripts/backfill-history.ts"
