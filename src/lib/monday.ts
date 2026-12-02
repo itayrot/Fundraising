@@ -109,7 +109,13 @@ export async function createDonorItem(donor: CreateDonorInput): Promise<string> 
 
   const mutation = `
     mutation ($boardId: ID!, $groupId: String!, $name: String!, $columnValues: JSON!) {
-      create_item(board_id: $boardId, group_id: $groupId, item_name: $name, column_values: $columnValues) {
+      create_item(
+        board_id: $boardId
+        group_id: $groupId
+        item_name: $name
+        column_values: $columnValues
+        create_labels_if_missing: true
+      ) {
         id
       }
     }
