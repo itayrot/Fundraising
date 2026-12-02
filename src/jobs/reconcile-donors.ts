@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { eq, and, isNull, isNotNull, not, like } from 'drizzle-orm';
+import { eq, and, or, ne, lt, isNull, isNotNull, not, like } from 'drizzle-orm';
 import { db } from '../lib/db';
 import { transactions, webhookLog, syncState, customerRegistry } from '../db/schema';
 import { upsertDonor, ensureDonorPending } from '../lib/donor-service';
@@ -24,7 +24,46 @@ const API_DELAY = 1500;
  *   - 0         = reconciled, no Monday item created (failed / one-time)
  *   - positive  = Monday item ID (recurring: donor item; one-time: N/A, stored as 0)
  */
-export async function runReconcileDonors(): Promise<{
+const LOCK_OPERATION = 'reconcile-lock';
+// A full PayPal history load runs for hours; a lock older than this is treated as stale
+const LOCK_STALE_MS = 8 * 60 * 60 * 1000;
+
+/** Prevents two reconcile runs (cron every 10 minutes) from processing the same rows. */
+async function acquireLock(): Promise<boolean> {
+  await db
+    .insert(syncState)
+    .values({ operation: LOCK_OPERATION, status: 'idle', lastRun: new Date(0) })
+    .onConflictDoNothing({ target: syncState.operation });
+  const taken = await db
+    .update(syncState)
+    .set({ status: 'running', lastRun: new Date(), details: { pid: process.pid } })
+    .where(
+      and(
+        eq(syncState.operation, LOCK_OPERATION),
+        or(ne(syncState.status, 'running'), lt(syncState.lastRun, new Date(Date.now() - LOCK_STALE_MS))),
+      ),
+    )
+    .returning({ id: syncState.id });
+  return taken.length > 0;
+}
+
+async function releaseLock(): Promise<void> {
+  await db.update(syncState).set({ status: 'idle' }).where(eq(syncState.operation, LOCK_OPERATION));
+}
+
+export async function runReconcileDonors(): Promise<{ processed: number; errors: number }> {
+  if (!(await acquireLock())) {
+    console.log('[reconcile] Another reconcile run is still in progress - skipping');
+    return { processed: 0, errors: 0 };
+  }
+  try {
+    return await reconcileUnlocked();
+  } finally {
+    await releaseLock();
+  }
+}
+
+async function reconcileUnlocked(): Promise<{
   processed: number;
   errors: number;
 }> {
@@ -41,7 +80,8 @@ export async function runReconcileDonors(): Promise<{
         isNull(transactions.mondayTxItemId),
         eq(transactions.status, 'succeeded'),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${succeeded.length} unreconciled succeeded transaction(s)`);
 
@@ -108,7 +148,8 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, true),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedRecurring.length} unreconciled failed recurring transaction(s)`);
 
@@ -175,7 +216,8 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, false),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedOneTime.length} unreconciled failed one-time transaction(s)`);
 

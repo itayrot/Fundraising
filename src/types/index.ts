@@ -33,6 +33,8 @@ export interface CreateDonorInput {
   mondayBoardStatus?: 'Active' | 'Pending';
   /** Sum of all succeeded transactions for this donor */
   totalDonated?: number;
+  /** "Hyp", "PayPal" or "Hyp + PayPal"; defaults to the transaction platform */
+  platformLabel?: string;
 }
 
 export interface UpdateDonorInput {
@@ -41,4 +43,6 @@ export interface UpdateDonorInput {
   status?: 'Active' | 'Pending' | 'Inactive';
   /** Sum of all succeeded transactions for this donor */
   totalDonated?: number;
+  /** "Hyp", "PayPal" or "Hyp + PayPal" */
+  platform?: string;
 }
