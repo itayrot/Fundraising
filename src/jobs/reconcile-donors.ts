@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { eq, and, isNull, isNotNull, not, like } from 'drizzle-orm';
+import { eq, and, or, ne, lt, isNull, isNotNull, not, like } from 'drizzle-orm';
 import { db } from '../lib/db';
 import { transactions, webhookLog, syncState, customerRegistry } from '../db/schema';
 import { upsertDonor, ensureDonorPending } from '../lib/donor-service';
@@ -24,7 +24,56 @@ const API_DELAY = 1500;
  *   - 0         = reconciled, no Monday item created (failed / one-time)
  *   - positive  = Monday item ID (recurring: donor item; one-time: N/A, stored as 0)
  */
-export async function runReconcileDonors(): Promise<{
+const LOCK_OPERATION = 'reconcile-lock';
+// A running reconcile refreshes the lock every minute (heartbeat), so a long PayPal
+// history load keeps it. A lock not refreshed for this long belongs to a dead
+// process. (Kept above the ~1h the one-off merge script holds it without a heartbeat.)
+const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+const LOCK_HEARTBEAT_MS = 60 * 1000;
+
+/** Prevents two reconcile runs (cron every 10 minutes) from processing the same rows. */
+async function acquireLock(): Promise<boolean> {
+  await db
+    .insert(syncState)
+    .values({ operation: LOCK_OPERATION, status: 'idle', lastRun: new Date(0) })
+    .onConflictDoNothing({ target: syncState.operation });
+  const taken = await db
+    .update(syncState)
+    .set({ status: 'running', lastRun: new Date(), details: { pid: process.pid } })
+    .where(
+      and(
+        eq(syncState.operation, LOCK_OPERATION),
+        or(ne(syncState.status, 'running'), lt(syncState.lastRun, new Date(Date.now() - LOCK_STALE_MS))),
+      ),
+    )
+    .returning({ id: syncState.id });
+  return taken.length > 0;
+}
+
+async function releaseLock(): Promise<void> {
+  await db.update(syncState).set({ status: 'idle' }).where(eq(syncState.operation, LOCK_OPERATION));
+}
+
+export async function runReconcileDonors(): Promise<{ processed: number; errors: number }> {
+  if (!(await acquireLock())) {
+    console.log('[reconcile] Another reconcile run is still in progress - skipping');
+    return { processed: 0, errors: 0 };
+  }
+  const heartbeat = setInterval(() => {
+    db.update(syncState)
+      .set({ lastRun: new Date() })
+      .where(and(eq(syncState.operation, LOCK_OPERATION), eq(syncState.status, 'running')))
+      .catch(err => console.error('[reconcile] Lock heartbeat failed:', err));
+  }, LOCK_HEARTBEAT_MS);
+  try {
+    return await reconcileUnlocked();
+  } finally {
+    clearInterval(heartbeat);
+    await releaseLock();
+  }
+}
+
+async function reconcileUnlocked(): Promise<{
   processed: number;
   errors: number;
 }> {
@@ -41,7 +90,8 @@ export async function runReconcileDonors(): Promise<{
         isNull(transactions.mondayTxItemId),
         eq(transactions.status, 'succeeded'),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${succeeded.length} unreconciled succeeded transaction(s)`);
 
@@ -62,6 +112,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE calling upsertDonor so getDonorStats sees this transaction
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -80,7 +135,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: mondayItemId || 0, email: resolvedEmail })
+        .set({ mondayTxItemId: mondayItemId || 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Processed ${tx.transactionId} for ${resolvedEmail} (${tx.isRecurring ? 'recurring' : 'one-time'}, mondayItem=${mondayItemId})`);
@@ -103,7 +158,8 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, true),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedRecurring.length} unreconciled failed recurring transaction(s)`);
 
@@ -124,6 +180,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -142,7 +203,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Marked/Created Pending: ${resolvedEmail} (tx: ${tx.transactionId})`);
@@ -165,7 +226,8 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, false),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedOneTime.length} unreconciled failed one-time transaction(s)`);
 
@@ -186,6 +248,11 @@ export async function runReconcileDonors(): Promise<{
         continue;
       }
 
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
+      }
+
       const normalized: NormalizedTransaction = {
         transactionId: tx.transactionId,
         email: resolvedEmail,
@@ -204,7 +271,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Logged failed one-time in Monday: ${resolvedEmail} (tx: ${tx.transactionId})`);

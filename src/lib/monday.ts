@@ -1,4 +1,5 @@
 import type { CreateDonorInput, UpdateDonorInput } from '../types';
+import { singlePlatformLabel } from './currency';
 
 const MONDAY_API_URL = 'https://api.monday.com/v2';
 
@@ -82,6 +83,15 @@ export async function findDonorByEmail(email: string): Promise<string | null> {
   return items.length > 0 ? items[0].id : null;
 }
 
+/** Currency label of a Monthly board row, upper-cased ('' when unset). */
+export async function getMasterRowCurrency(itemId: string): Promise<string> {
+  const data = (await mondayRequest(
+    `query ($ids: [ID!]) { items(ids: $ids) { column_values(ids: ["${cols.currency()}"]) { text } } }`,
+    { ids: [itemId] },
+  )) as { items: { column_values: { text: string | null }[] }[] };
+  return (data.items?.[0]?.column_values?.[0]?.text ?? '').trim().toUpperCase();
+}
+
 /** Monday date column format */
 function dateColVal(dateStr: string): object {
   return { date: dateStr };
@@ -100,15 +110,21 @@ export async function createDonorItem(donor: CreateDonorInput): Promise<string> 
     ...(donor.totalDonated != null ? { [cols.totalDonated()]: donor.totalDonated } : {}),
     // Currency - status column (uses label)
     [cols.currency()]: { label: donor.currency },
-    // Platform - plain text column
-    [cols.platform()]: capitalise(donor.platform),
+    // Platform - plain text column ("Hyp", "PayPal" or "Hyp + PayPal")
+    [cols.platform()]: donor.platformLabel ?? singlePlatformLabel(donor.platform),
     // Status - status column (uses label)
     [cols.status()]: { label: donor.mondayBoardStatus ?? 'Active' },
   });
 
   const mutation = `
     mutation ($boardId: ID!, $groupId: String!, $name: String!, $columnValues: JSON!) {
-      create_item(board_id: $boardId, group_id: $groupId, item_name: $name, column_values: $columnValues) {
+      create_item(
+        board_id: $boardId
+        group_id: $groupId
+        item_name: $name
+        column_values: $columnValues
+        create_labels_if_missing: true
+      ) {
         id
       }
     }
@@ -129,8 +145,12 @@ const oneTimeCols = {
   email: () => process.env.MONDAY_ONE_TIME_COL_EMAIL || 'email',
   date: 'date4',
   amount: 'numbers',
+  currency: 'text_mm1tk2x8',
   // Optional status column on the one-time board (status type)
   status: () => process.env.MONDAY_ONE_TIME_COL_STATUS || null,
+  // Optional columns added for the PayPal integration (skipped while not configured)
+  totalDonated: () => process.env.MONDAY_ONE_TIME_COL_TOTAL_DONATED || null,
+  platform: () => process.env.MONDAY_ONE_TIME_COL_PLATFORM || null,
 };
 
 export async function createOneTimeDonationItem(donor: CreateDonorInput): Promise<string> {
@@ -244,9 +264,18 @@ const subitemCols = {
  */
 export async function createDonationSubitem(
   parentItemId: string,
-  donation: { date: string; amount: string | number; currency: string; status: string },
+  donation: {
+    date: string;
+    amount: string | number;
+    currency: string;
+    status: string;
+    /** e.g. "PayPal Monthly" or "Hyp One-time"; appended to the subitem name */
+    kind?: string;
+  },
 ): Promise<string> {
-  const name = `${donation.date} | ${donation.amount} ${donation.currency} | ${donation.status}`;
+  const name =
+    `${donation.date} | ${donation.amount} ${donation.currency} | ${donation.status}` +
+    (donation.kind ? ` | ${donation.kind}` : '');
 
   const boardType = await detectSubitemBoard(parentItemId);
   const sc = subitemCols[boardType];
@@ -284,12 +313,22 @@ async function detectSubitemBoard(parentItemId: string): Promise<'monthly' | 'on
 
 export async function updateOneTimeParentItem(
   itemId: string,
-  updates: { date?: string; amount?: string | number; currency?: string },
+  updates: {
+    date?: string;
+    amount?: string | number;
+    currency?: string;
+    totalDonated?: number;
+    platform?: string;
+  },
 ): Promise<void> {
   const columnValues: Record<string, unknown> = {};
   if (updates.date) columnValues[oneTimeCols.date] = dateColVal(updates.date);
   if (updates.amount != null) columnValues[oneTimeCols.amount] = Number(updates.amount);
-  if (updates.currency) columnValues['text_mm1tk2x8'] = updates.currency;
+  if (updates.currency) columnValues[oneTimeCols.currency] = updates.currency;
+  const totalCol = oneTimeCols.totalDonated();
+  if (totalCol && updates.totalDonated != null) columnValues[totalCol] = updates.totalDonated;
+  const platformCol = oneTimeCols.platform();
+  if (platformCol && updates.platform) columnValues[platformCol] = updates.platform;
 
   if (Object.keys(columnValues).length === 0) return;
 
@@ -321,6 +360,9 @@ export async function updateDonorItem(itemId: string, updates: UpdateDonorInput)
   if (updates.totalDonated != null) {
     columnValues[cols.totalDonated()] = updates.totalDonated;
   }
+  if (updates.platform) {
+    columnValues[cols.platform()] = updates.platform;
+  }
 
   if (Object.keys(columnValues).length === 0) return;
 
@@ -343,8 +385,120 @@ export async function updateDonorItem(itemId: string, updates: UpdateDonorInput)
   });
 }
 
-function capitalise(s: string): string {
-  return s.charAt(0).toUpperCase() + s.slice(1);
+// ── Helpers for merging donor rows (one row per donor across Monday) ─────────────
+
+export interface DonationSubitem {
+  id: string;
+  name: string;
+  date: string;
+  amount: string;
+  currency: string;
+  status: string;
+}
+
+/** Reads all donation subitems of a parent item (either board). */
+export async function getDonationSubitems(parentItemId: string): Promise<DonationSubitem[]> {
+  const boardType = await detectSubitemBoard(parentItemId);
+  const sc = subitemCols[boardType];
+  const query = `
+    query ($ids: [ID!]) {
+      items(ids: $ids) {
+        subitems {
+          id
+          name
+          column_values(ids: ["${sc.date}", "${sc.amount}", "${sc.currency}", "${sc.status}"]) { id text }
+        }
+      }
+    }
+  `;
+  const data = (await mondayRequest(query, { ids: [parentItemId] })) as {
+    items: { subitems: { id: string; name: string; column_values: { id: string; text: string | null }[] }[] | null }[];
+  };
+  return (data.items?.[0]?.subitems ?? []).map(s => {
+    const v = (id: string) => s.column_values.find(c => c.id === id)?.text ?? '';
+    return { id: s.id, name: s.name, date: v(sc.date), amount: v(sc.amount), currency: v(sc.currency), status: v(sc.status) };
+  });
+}
+
+/**
+ * Date / amount / currency stored on a One-time board row itself. Old rows from
+ * before subitems existed hold their only donation here.
+ */
+export async function getOneTimeRowFields(itemId: string): Promise<{ date: string; amount: string; currency: string }> {
+  const query = `
+    query ($ids: [ID!]) {
+      items(ids: $ids) {
+        column_values(ids: ["${oneTimeCols.date}", "${oneTimeCols.amount}", "${oneTimeCols.currency}"]) { id text }
+      }
+    }
+  `;
+  const data = (await mondayRequest(query, { ids: [itemId] })) as {
+    items: { column_values: { id: string; text: string | null }[] }[];
+  };
+  const cv = data.items?.[0]?.column_values ?? [];
+  const v = (id: string) => cv.find(c => c.id === id)?.text ?? '';
+  return { date: v(oneTimeCols.date), amount: v(oneTimeCols.amount), currency: v(oneTimeCols.currency) };
+}
+
+/** Archives an item (recoverable from the board's archive in Monday). */
+export async function archiveItem(itemId: string): Promise<void> {
+  await mondayRequest(`mutation ($id: ID!) { archive_item(item_id: $id) { id } }`, { id: itemId });
+}
+
+export interface BoardItemSummary {
+  id: string;
+  name: string;
+  email: string;
+  createdAt: string;
+  subitemCount: number;
+  date: string;
+  amount: string;
+  currency: string;
+}
+
+/** Lists every item of the master or one-time board with its email (cursor pagination). */
+export async function listBoardItems(board: 'master' | 'oneTime'): Promise<BoardItemSummary[]> {
+  const boardId = board === 'master' ? process.env.MONDAY_MASTER_BOARD_ID : process.env.MONDAY_BOARD_ONE_TIME;
+  const emailCol = board === 'master' ? cols.email() : oneTimeCols.email();
+  const dateCol = board === 'master' ? cols.firstDate() : oneTimeCols.date;
+  const amountCol = board === 'master' ? cols.amount() : oneTimeCols.amount;
+  const currencyCol = board === 'master' ? cols.currency() : oneTimeCols.currency;
+  const fields = `
+    id name created_at
+    subitems { id }
+    column_values(ids: ["${emailCol}", "${dateCol}", "${amountCol}", "${currencyCol}"]) { id text }
+  `;
+  type Page = { cursor: string | null; items: Array<{ id: string; name: string; created_at: string; subitems: { id: string }[] | null; column_values: { id: string; text: string | null }[] }> };
+
+  const out: BoardItemSummary[] = [];
+  let page: Page;
+  const first = (await mondayRequest(
+    `query ($b: [ID!]) { boards(ids: $b) { items_page(limit: 200) { cursor items { ${fields} } } } }`,
+    { b: [boardId] },
+  )) as { boards: { items_page: Page }[] };
+  page = first.boards[0].items_page;
+  for (;;) {
+    for (const it of page.items) {
+      const v = (id: string) => it.column_values.find(c => c.id === id)?.text ?? '';
+      out.push({
+        id: it.id,
+        name: it.name,
+        email: v(emailCol).trim().toLowerCase(),
+        createdAt: it.created_at,
+        subitemCount: it.subitems?.length ?? 0,
+        date: v(dateCol),
+        amount: v(amountCol),
+        currency: v(currencyCol),
+      });
+    }
+    if (!page.cursor) break;
+    const next = (await mondayRequest(
+      `query ($c: String!) { next_items_page(limit: 200, cursor: $c) { cursor items { ${fields} } } }`,
+      { c: page.cursor },
+    )) as { next_items_page: Page };
+    page = next.next_items_page;
+  }
+  return out;
 }
 
 function mapOneTimeStatusLabel(status: CreateDonorInput['status']): string | null {

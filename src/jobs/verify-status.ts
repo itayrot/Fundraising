@@ -37,6 +37,8 @@ export async function runVerifyStatus(): Promise<VerifyStatusResult> {
         sql`EXTRACT(DAY FROM ${donorMap.firstDonationDate}::date) = ${todayDay}`,
         ne(donorMap.lastDonationDate, todayStr),
         ne(donorMap.status, 'inactive'),
+        // PayPal monthly donors get their status from the PayPal subscription (sync-paypal-subscriptions)
+        ne(donorMap.platform, 'paypal'),
       ),
     );
 

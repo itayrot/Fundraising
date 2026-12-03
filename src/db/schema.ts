@@ -42,6 +42,9 @@ export const donorMap = pgTable('donor_map', {
   agreementId: varchar('agreement_id', { length: 100 }),
   // 'active' | 'pending' | 'inactive'
   status: varchar('status', { length: 20 }).notNull().default('active'),
+  // Donations imported into Monday by hand that are not in `transactions`
+  // (e.g. PayPal history before 2023-12). Added to Total Donated. In `currency`.
+  historyTotal: numeric('history_total', { precision: 12, scale: 2 }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -82,4 +85,19 @@ export const webhookLog = pgTable('webhook_log', {
   agreementId: varchar('agreement_id', { length: 100 }),
   // UserId from Hyp = nationalId in CSV, used to match recurring charges to donor email
   userId: varchar('user_id', { length: 100 }),
+});
+
+/** PayPal webhook deliveries (see migrations/005_paypal_webhook_log.sql). */
+export const paypalWebhookLog = pgTable('paypal_webhook_log', {
+  id: serial('id').primaryKey(),
+  eventId: varchar('event_id', { length: 100 }).unique().notNull(),
+  eventType: varchar('event_type', { length: 100 }).notNull(),
+  resourceId: varchar('resource_id', { length: 100 }),
+  subscriptionId: varchar('subscription_id', { length: 100 }),
+  verified: boolean('verified').notNull().default(false),
+  // 'received' | 'processed' | 'skipped' | 'logged' | 'no-email' | 'invalid-signature' | 'error'
+  status: varchar('status', { length: 20 }).notNull().default('received'),
+  errorMessage: varchar('error_message', { length: 500 }),
+  rawEvent: jsonb('raw_event').notNull(),
+  receivedAt: timestamp('received_at').defaultNow().notNull(),
 });
