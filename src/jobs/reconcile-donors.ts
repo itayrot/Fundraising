@@ -25,8 +25,11 @@ const API_DELAY = 1500;
  *   - positive  = Monday item ID (recurring: donor item; one-time: N/A, stored as 0)
  */
 const LOCK_OPERATION = 'reconcile-lock';
-// A full PayPal history load runs for hours; a lock older than this is treated as stale
-const LOCK_STALE_MS = 8 * 60 * 60 * 1000;
+// A running reconcile refreshes the lock every minute (heartbeat), so a long PayPal
+// history load keeps it. A lock not refreshed for this long belongs to a dead
+// process. (Kept above the ~1h the one-off merge script holds it without a heartbeat.)
+const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+const LOCK_HEARTBEAT_MS = 60 * 1000;
 
 /** Prevents two reconcile runs (cron every 10 minutes) from processing the same rows. */
 async function acquireLock(): Promise<boolean> {
@@ -56,9 +59,16 @@ export async function runReconcileDonors(): Promise<{ processed: number; errors:
     console.log('[reconcile] Another reconcile run is still in progress - skipping');
     return { processed: 0, errors: 0 };
   }
+  const heartbeat = setInterval(() => {
+    db.update(syncState)
+      .set({ lastRun: new Date() })
+      .where(and(eq(syncState.operation, LOCK_OPERATION), eq(syncState.status, 'running')))
+      .catch(err => console.error('[reconcile] Lock heartbeat failed:', err));
+  }, LOCK_HEARTBEAT_MS);
   try {
     return await reconcileUnlocked();
   } finally {
+    clearInterval(heartbeat);
     await releaseLock();
   }
 }

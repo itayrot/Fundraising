@@ -42,6 +42,9 @@ export const donorMap = pgTable('donor_map', {
   agreementId: varchar('agreement_id', { length: 100 }),
   // 'active' | 'pending' | 'inactive'
   status: varchar('status', { length: 20 }).notNull().default('active'),
+  // Donations imported into Monday by hand that are not in `transactions`
+  // (e.g. PayPal history before 2023-12). Added to Total Donated. In `currency`.
+  historyTotal: numeric('history_total', { precision: 12, scale: 2 }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

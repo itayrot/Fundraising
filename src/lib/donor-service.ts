@@ -62,7 +62,82 @@ export async function getDonorTotal(email: string, currency: string): Promise<nu
     .select({ amount: transactions.amount, currency: transactions.currency })
     .from(transactions)
     .where(and(eq(transactions.email, email), eq(transactions.status, 'succeeded')));
-  return round2(rows.reduce((sum, r) => sum + convert(Number(r.amount), r.currency, currency), 0));
+  const total = rows.reduce((sum, r) => sum + convert(Number(r.amount), r.currency, currency), 0);
+  // Hand-imported history that is not in `transactions` (see computeHistoryTotal)
+  const [donor] = await db
+    .select({ historyTotal: donorMap.historyTotal, currency: donorMap.currency })
+    .from(donorMap)
+    .where(eq(donorMap.email, email))
+    .limit(1);
+  const history = donor?.historyTotal ? convert(Number(donor.historyTotal), donor.currency, currency) : 0;
+  return round2(total + history);
+}
+
+// ── Hand-imported history on Monday rows ─────────────────────────────────────
+// Some Monthly rows were imported by hand with their past donations as subitems,
+// including PayPal donations that the PayPal history load also brings in.
+
+type HistoryItem = { month: string; amount: number; currency: string };
+const importedPools = new Map<string, HistoryItem[]>();
+
+/** Takes one item with the same month and amount out of `pool`. */
+function takeMatch(pool: HistoryItem[], month: string, amount: number): boolean {
+  const i = pool.findIndex(p => p.month === month && Math.abs(p.amount - amount) < 0.01);
+  if (i < 0) return false;
+  pool.splice(i, 1);
+  return true;
+}
+
+/**
+ * Succeeded subitems of a row that did not come from this integration: not written
+ * by the PayPal sync and not matched by one of the donor's Hyp transactions.
+ */
+async function loadImportedSubitems(rowId: string, email: string): Promise<HistoryItem[]> {
+  const subs = await getDonationSubitems(rowId);
+  const pool = subs
+    .filter(
+      s =>
+        !s.name.includes('PayPal') &&
+        !/\| (Failed|Refunded)\b/.test(s.name) &&
+        s.date &&
+        Number(s.amount) > 0 &&
+        (!s.status || s.status === 'Succeeded'),
+    )
+    .map(s => ({ month: s.date.slice(0, 7), amount: Number(s.amount), currency: s.currency.trim().toUpperCase() }));
+  const hyp = await db
+    .select({ date: transactions.transactionDate, amount: transactions.amount })
+    .from(transactions)
+    .where(and(eq(transactions.email, email), eq(transactions.platform, 'hyp'), eq(transactions.status, 'succeeded')));
+  for (const h of hyp) takeMatch(pool, dateString(h.date).slice(0, 7), Number(h.amount));
+  return pool;
+}
+
+/**
+ * True when this PayPal donation already sits on the row as an imported subitem
+ * (same month and amount). Each imported subitem covers one donation, per process.
+ */
+async function alreadyImported(rowId: string, tx: NormalizedTransaction): Promise<boolean> {
+  if (tx.platform !== 'paypal' || tx.status !== 'succeeded') return false;
+  let pool = importedPools.get(rowId);
+  if (!pool) {
+    pool = await loadImportedSubitems(rowId, tx.email);
+    importedPools.set(rowId, pool);
+  }
+  return takeMatch(pool, dateString(tx.transactionDate).slice(0, 7), Number(tx.amount));
+}
+
+/**
+ * Sum of a Monthly row's imported subitems that match no transaction in the DB
+ * (Hyp or PayPal), in `currency`. Run after the PayPal history is in `transactions`.
+ */
+export async function computeHistoryTotal(rowId: string, email: string, currency: string): Promise<number> {
+  const pool = await loadImportedSubitems(rowId, email);
+  const paypal = await db
+    .select({ date: transactions.transactionDate, amount: transactions.amount })
+    .from(transactions)
+    .where(and(eq(transactions.email, email), eq(transactions.platform, 'paypal'), eq(transactions.status, 'succeeded')));
+  for (const p of paypal) takeMatch(pool, dateString(p.date).slice(0, 7), Number(p.amount));
+  return round2(pool.reduce((sum, p) => sum + convert(p.amount, p.currency in ILS_RATES ? p.currency : currency, currency), 0));
 }
 
 /** "Hyp", "PayPal" or "Hyp + PayPal" based on all of the donor's transactions. */
@@ -110,6 +185,7 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
       isRecurring: true,
       agreementId: tx.agreementId,
       status: 'active',
+      historyTotal: String(await computeHistoryTotal(itemId, tx.email, currency)),
     });
   console.log(`[donor-service] Linked existing Monthly row ${itemId} (${currency}) for ${tx.email}`);
   return getMasterDonor(tx.email);
@@ -148,6 +224,29 @@ const isDeletedItemError = (err: unknown) => {
 export async function upsertDonor(tx: NormalizedTransaction): Promise<number> {
   const txDate = dateString(tx.transactionDate);
   const master = await findOrAdoptMasterDonor(tx);
+
+  // PayPal donation already on the donor's row from a manual import: keep the
+  // imported subitem, only refresh Total Donated / Platform
+  if (tx.platform === 'paypal') {
+    if (master && (await alreadyImported(String(master.mondayItemId), tx))) {
+      await updateDonorItem(String(master.mondayItemId), {
+        totalDonated: await getDonorTotal(tx.email, master.currency),
+        platform: await getDonorPlatforms(tx.email),
+      });
+      console.log(`[donor-service] Already imported on Monthly row ${master.mondayItemId}, no new subitem for ${tx.email}`);
+      return Number(master.mondayItemId);
+    }
+    const oneTimeRow = !master && !tx.isRecurring ? await findOneTimeRow(tx.email) : null;
+    if (oneTimeRow && (await alreadyImported(oneTimeRow, tx))) {
+      const rowCurrency = (await getOneTimeRowFields(oneTimeRow)).currency.trim().toUpperCase();
+      await updateOneTimeParentItem(oneTimeRow, {
+        totalDonated: await getDonorTotal(tx.email, rowCurrency in ILS_RATES ? rowCurrency : tx.currency),
+        platform: await getDonorPlatforms(tx.email),
+      });
+      console.log(`[donor-service] Already imported on One-time row ${oneTimeRow}, no new subitem for ${tx.email}`);
+      return Number(oneTimeRow);
+    }
+  }
 
   // One-time donation from a donor who already has a Monthly row -> goes on that row
   if (!tx.isRecurring && master) {
