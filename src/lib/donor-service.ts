@@ -94,6 +94,8 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
   const label = await getMasterRowCurrency(itemId);
   const currency = label in ILS_RATES ? label : tx.currency;
   const txDate = dateString(tx.transactionDate);
+  // Plain insert: production donor_map has no unique index on email, and the
+  // reconcile lock keeps this single-writer (the email was just checked above).
   await db
     .insert(donorMap)
     .values({
@@ -108,8 +110,7 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
       isRecurring: true,
       agreementId: tx.agreementId,
       status: 'active',
-    })
-    .onConflictDoNothing({ target: donorMap.email });
+    });
   console.log(`[donor-service] Linked existing Monthly row ${itemId} (${currency}) for ${tx.email}`);
   return getMasterDonor(tx.email);
 }
