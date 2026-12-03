@@ -11,8 +11,10 @@ import {
   getDonationSubitems,
   getOneTimeRowFields,
   archiveItem,
+  findDonorByEmail,
+  getMasterRowCurrency,
 } from './monday';
-import { convert, round2, platformLabel, singlePlatformLabel } from './currency';
+import { convert, round2, platformLabel, singlePlatformLabel, ILS_RATES } from './currency';
 import type { NormalizedTransaction } from '../types';
 
 /**
@@ -77,6 +79,54 @@ async function getMasterDonor(email: string) {
   return donor ?? null;
 }
 
+/**
+ * PayPal donors may already have a Monthly row that was added by hand before this
+ * integration, so it is not in donor_map. Link that row instead of creating a
+ * second one. Hyp keeps its existing behaviour.
+ */
+async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
+  const donor = await getMasterDonor(tx.email);
+  if (donor || tx.platform !== 'paypal') return donor;
+
+  const itemId = await findDonorByEmail(tx.email);
+  if (!itemId) return null;
+
+  const label = await getMasterRowCurrency(itemId);
+  const currency = label in ILS_RATES ? label : tx.currency;
+  const txDate = dateString(tx.transactionDate);
+  await db
+    .insert(donorMap)
+    .values({
+      email: tx.email,
+      name: tx.name || null,
+      mondayItemId: Number(itemId),
+      firstDonationDate: txDate,
+      lastDonationDate: txDate,
+      amount: tx.amount,
+      currency,
+      platform: 'paypal',
+      isRecurring: true,
+      agreementId: tx.agreementId,
+      status: 'active',
+    })
+    .onConflictDoNothing({ target: donorMap.email });
+  console.log(`[donor-service] Linked existing Monthly row ${itemId} (${currency}) for ${tx.email}`);
+  return getMasterDonor(tx.email);
+}
+
+/**
+ * donor_map points at a Monthly row that no longer exists. For PayPal donors, if the
+ * board has another row with this email, point donor_map at it. Returns the row id or null.
+ */
+async function relinkMasterRow(donorId: number, staleItemId: number, tx: NormalizedTransaction): Promise<number | null> {
+  if (tx.platform !== 'paypal') return null;
+  const itemId = await findDonorByEmail(tx.email);
+  if (!itemId || Number(itemId) === staleItemId) return null;
+  await db.update(donorMap).set({ mondayItemId: Number(itemId), updatedAt: new Date() }).where(eq(donorMap.id, donorId));
+  console.log(`[donor-service] Re-linked ${tx.email} from missing row ${staleItemId} to Monthly row ${itemId}`);
+  return Number(itemId);
+}
+
 // One-time board lookups are cached per process, so a backfill that handles the
 // same donor several times in a row never creates a second row before Monday's
 // search index has caught up.
@@ -96,7 +146,7 @@ const isDeletedItemError = (err: unknown) => {
 
 export async function upsertDonor(tx: NormalizedTransaction): Promise<number> {
   const txDate = dateString(tx.transactionDate);
-  const master = await getMasterDonor(tx.email);
+  const master = await findOrAdoptMasterDonor(tx);
 
   // One-time donation from a donor who already has a Monthly row -> goes on that row
   if (!tx.isRecurring && master) {
@@ -105,6 +155,11 @@ export async function upsertDonor(tx: NormalizedTransaction): Promise<number> {
       return Number(master.mondayItemId);
     } catch (err) {
       if (!isDeletedItemError(err)) throw err;
+      const relinked = await relinkMasterRow(master.id, Number(master.mondayItemId), tx);
+      if (relinked) {
+        await addOneTimeToMaster({ ...master, mondayItemId: relinked }, tx, txDate);
+        return relinked;
+      }
       console.log(`[donor-service] Monthly row ${master.mondayItemId} deleted/archived, logging one-time donation on One-time board for ${tx.email}`);
       // fall through to the One-time board
     }
@@ -119,8 +174,13 @@ export async function upsertDonor(tx: NormalizedTransaction): Promise<number> {
     await updateExistingDonor(master.id, mondayItemId, master.currency, tx, txDate);
   } catch (err: unknown) {
     if (!isDeletedItemError(err)) throw err;
-    console.log(`[donor-service] Monday item ${master.mondayItemId} is deleted/archived, recreating for ${tx.email}`);
-    mondayItemId = await recreateDonor(master.id, tx, txDate);
+    const relinked = await relinkMasterRow(master.id, mondayItemId, tx);
+    if (relinked) {
+      mondayItemId = relinked;
+    } else {
+      console.log(`[donor-service] Monday item ${master.mondayItemId} is deleted/archived, recreating for ${tx.email}`);
+      mondayItemId = await recreateDonor(master.id, tx, txDate);
+    }
     await updateExistingDonor(master.id, mondayItemId, master.currency, tx, txDate);
   }
   return mondayItemId;

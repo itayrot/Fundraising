@@ -83,6 +83,15 @@ export async function findDonorByEmail(email: string): Promise<string | null> {
   return items.length > 0 ? items[0].id : null;
 }
 
+/** Currency label of a Monthly board row, upper-cased ('' when unset). */
+export async function getMasterRowCurrency(itemId: string): Promise<string> {
+  const data = (await mondayRequest(
+    `query ($ids: [ID!]) { items(ids: $ids) { column_values(ids: ["${cols.currency()}"]) { text } } }`,
+    { ids: [itemId] },
+  )) as { items: { column_values: { text: string | null }[] }[] };
+  return (data.items?.[0]?.column_values?.[0]?.text ?? '').trim().toUpperCase();
+}
+
 /** Monday date column format */
 function dateColVal(dateStr: string): object {
   return { date: dateStr };
