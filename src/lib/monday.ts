@@ -16,6 +16,9 @@ const cols = {
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+/** Monday refuses calls (daily quota used up, or still limited after all retries). */
+export class MondayRateLimitError extends Error {}
+
 async function mondayRequest(query: string, variables?: Record<string, unknown>): Promise<unknown> {
   const MAX_RETRIES = 5;
 
@@ -31,6 +34,8 @@ async function mondayRequest(query: string, variables?: Record<string, unknown>)
     });
 
     if (response.status === 429) {
+      // The daily quota (10,000 calls on Pro) resets at 00:00 UTC, retrying now is useless
+      if (/daily/i.test(await response.text())) throw new MondayRateLimitError('Monday API: daily call limit reached');
       const waitSec = Math.min(5 * 2 ** attempt, 60);
       console.log(`[monday] Rate limited (429), waiting ${waitSec}s before retry ${attempt + 1}/${MAX_RETRIES}`);
       await sleep(waitSec * 1000);
@@ -57,10 +62,24 @@ async function mondayRequest(query: string, variables?: Record<string, unknown>)
     return data.data;
   }
 
-  throw new Error('Monday API: max retries exceeded due to rate limiting');
+  throw new MondayRateLimitError('Monday API: max retries exceeded due to rate limiting');
+}
+
+const normalizeEmail = (email: string) => email.trim().toLowerCase();
+
+/**
+ * Emails on each board, loaded once before a large run. An email that is not here needs
+ * no search call; one that is here is still searched, so the matching stays Monday's.
+ */
+let boardEmails: { master: Set<string>; oneTime: Set<string> } | null = null;
+
+export async function preloadBoardEmails(): Promise<void> {
+  const emails = async (board: 'master' | 'oneTime') => new Set((await listBoardItems(board)).map(i => i.email));
+  boardEmails = { master: await emails('master'), oneTime: await emails('oneTime') };
 }
 
 export async function findDonorByEmail(email: string): Promise<string | null> {
+  if (boardEmails && !boardEmails.master.has(normalizeEmail(email))) return null;
   // Search by the email text column (text_mkza29j2)
   const query = `
     query ($boardId: ID!, $email: String!) {
@@ -138,6 +157,8 @@ export async function createDonorItem(donor: CreateDonorInput): Promise<string> 
     columnValues,
   })) as { create_item: { id: string } };
 
+  boardEmails?.master.add(normalizeEmail(donor.email));
+  subitemBoards.set(data.create_item.id, 'monthly');
   return data.create_item.id;
 }
 
@@ -193,6 +214,7 @@ export async function createOneTimeDonationItem(donor: CreateDonorInput): Promis
  * Returns the item ID if found, null otherwise.
  */
 export async function findOneTimeDonorByEmail(email: string): Promise<string | null> {
+  if (boardEmails && !boardEmails.oneTime.has(normalizeEmail(email))) return null;
   const emailColId = oneTimeCols.email();
   const query = `
     query ($boardId: ID!, $email: String!) {
@@ -227,6 +249,8 @@ export async function createOneTimeDonorParentItem(donor: {
   date?: string;
   amount?: string | number;
   currency?: string;
+  totalDonated?: number;
+  platform?: string;
 }): Promise<string> {
   const emailColId = oneTimeCols.email();
   const colVals: Record<string, unknown> = {
@@ -235,6 +259,10 @@ export async function createOneTimeDonorParentItem(donor: {
   if (donor.date) colVals[oneTimeCols.date] = dateColVal(donor.date);
   if (donor.amount != null) colVals[oneTimeCols.amount] = Number(donor.amount);
   if (donor.currency) colVals['text_mm1tk2x8'] = donor.currency;
+  const totalCol = oneTimeCols.totalDonated();
+  if (totalCol && donor.totalDonated != null) colVals[totalCol] = donor.totalDonated;
+  const platformCol = oneTimeCols.platform();
+  if (platformCol && donor.platform) colVals[platformCol] = donor.platform;
   const columnValues = JSON.stringify(colVals);
 
   const mutation = `
@@ -251,6 +279,8 @@ export async function createOneTimeDonorParentItem(donor: {
     columnValues,
   })) as { create_item: { id: string } };
 
+  boardEmails?.oneTime.add(normalizeEmail(donor.email));
+  subitemBoards.set(data.create_item.id, 'oneTime');
   return data.create_item.id;
 }
 
@@ -305,11 +335,18 @@ export async function createDonationSubitem(
   return data.create_subitem.id;
 }
 
+/** Board type per row, so it is asked once per process (rows never change boards). */
+const subitemBoards = new Map<string, 'monthly' | 'oneTime'>();
+
 async function detectSubitemBoard(parentItemId: string): Promise<'monthly' | 'oneTime'> {
+  const known = subitemBoards.get(parentItemId);
+  if (known) return known;
   const query = `query { items(ids: [${parentItemId}]) { board { id } } }`;
   const data = (await mondayRequest(query)) as { items: { board: { id: string } }[] };
   const boardId = data.items?.[0]?.board?.id;
-  return boardId === process.env.MONDAY_BOARD_ONE_TIME ? 'oneTime' : 'monthly';
+  const board = boardId === process.env.MONDAY_BOARD_ONE_TIME ? 'oneTime' : 'monthly';
+  if (boardId) subitemBoards.set(parentItemId, board);
+  return board;
 }
 
 export async function updateOneTimeParentItem(

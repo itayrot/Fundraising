@@ -30,7 +30,7 @@ export interface CreateDonorInput {
   isRecurring: boolean;
   agreementId: string | null;
   /** Master recurring board status column */
-  mondayBoardStatus?: 'Active' | 'Pending';
+  mondayBoardStatus?: 'Active' | 'Pending' | 'Inactive';
   /** Sum of all succeeded transactions for this donor */
   totalDonated?: number;
   /** "Hyp", "PayPal" or "Hyp + PayPal"; defaults to the transaction platform */

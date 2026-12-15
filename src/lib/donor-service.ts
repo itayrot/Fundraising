@@ -336,12 +336,12 @@ async function upsertOneTimeDonor(tx: NormalizedTransaction, txDate: string): Pr
       date: txDate,
       amount: tx.amount,
       currency: tx.currency,
+      totalDonated: await getDonorTotal(tx.email, tx.currency),
+      platform: await getDonorPlatforms(tx.email),
     });
     oneTimeRowCache.set(tx.email, parentItemId);
     console.log(`[donor-service] Created one-time donor item for ${tx.email} (Monday item ${parentItemId})`);
-  }
-
-  if (await isHistorical(tx)) {
+  } else if (await isHistorical(tx)) {
     const rowCurrency = (await getOneTimeRowFields(parentItemId)).currency.trim().toUpperCase();
     await updateOneTimeParentItem(parentItemId, {
       totalDonated: await getDonorTotal(tx.email, rowCurrency in ILS_RATES ? rowCurrency : tx.currency),
@@ -436,6 +436,8 @@ async function createNewDonor(
   const dates = await getDonorDates(tx.email, tx.isRecurring);
   const firstDate = dates.first ?? today;
   const lastDate = dates.last ?? today;
+  // A donor whose charges stopped long ago (history load) does not start as Active
+  const rowStatus = affectsStatus(mondayBoardStatus === 'Pending' ? today : lastDate) ? mondayBoardStatus : 'Inactive';
 
   const mondayItemId = await createDonorItem({
     email: tx.email,
@@ -448,7 +450,7 @@ async function createNewDonor(
     lastDonationDate: lastDate,
     isRecurring: tx.isRecurring,
     agreementId: tx.agreementId,
-    mondayBoardStatus,
+    mondayBoardStatus: rowStatus,
     totalDonated: await getDonorTotal(tx.email, tx.currency),
   });
 
@@ -462,7 +464,7 @@ async function createNewDonor(
     currency: tx.currency,
     platform: tx.platform,
     agreementId: tx.agreementId,
-    status: mondayBoardStatus === 'Pending' ? 'pending' : 'active',
+    status: rowStatus.toLowerCase(),
   });
 
   // A one-time donor who became monthly: bring their One-time history over first

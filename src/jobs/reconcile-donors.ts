@@ -5,11 +5,14 @@ import { transactions, webhookLog, syncState, customerRegistry } from '../db/sch
 import { upsertDonor, ensureDonorPending } from '../lib/donor-service';
 import { checkWebhookHealth } from '../lib/alert';
 import { withSyncLock } from '../lib/sync-lock';
+import { MondayRateLimitError, preloadBoardEmails } from '../lib/monday';
 import { displayCutoff } from '../lib/display-window';
 import type { NormalizedTransaction, Currency, Platform } from '../types';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const API_DELAY = 1500;
+// Above this many pending donations (history load), read the boards' emails once up front
+const BULK_RUN = 200;
 
 /**
  * Reconciles unprocessed transactions against webhook_log to build donor_map
@@ -41,6 +44,8 @@ async function reconcileUnlocked(): Promise<{
 }> {
   let processed = 0;
   let errors = 0;
+  // Set when Monday refuses calls: the rest stays pending for a later run
+  let stopped = false;
 
   // ── 1. Succeeded transactions ────────────────────────────────────────────────
 
@@ -64,6 +69,8 @@ async function reconcileUnlocked(): Promise<{
     lastPending.set(t.email, i);
     if (t.isRecurring) lastPending.set(`${t.email} recurring`, i);
   });
+
+  if (succeeded.length > BULK_RUN) await preloadBoardEmails();
 
   for (const [index, tx] of succeeded.entries()) {
     try {
@@ -124,6 +131,10 @@ async function reconcileUnlocked(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error processing ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
 
@@ -143,7 +154,7 @@ async function reconcileUnlocked(): Promise<{
 
   console.log(`[reconcile] Found ${failedRecurring.length} unreconciled failed recurring transaction(s)`);
 
-  for (const tx of failedRecurring) {
+  for (const tx of stopped ? [] : failedRecurring) {
     try {
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
@@ -192,6 +203,10 @@ async function reconcileUnlocked(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error on failed recurring ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
 
@@ -211,7 +226,7 @@ async function reconcileUnlocked(): Promise<{
 
   console.log(`[reconcile] Found ${failedOneTime.length} unreconciled failed one-time transaction(s)`);
 
-  for (const tx of failedOneTime) {
+  for (const tx of stopped ? [] : failedOneTime) {
     try {
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
@@ -260,8 +275,14 @@ async function reconcileUnlocked(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error on failed one-time ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
+
+  if (stopped) console.log('[reconcile] Monday refuses more calls, the rest stays pending for a later run');
 
   // ── 4. Webhook health check ──────────────────────────────────────────────────
 
