@@ -83,13 +83,14 @@ export async function findDonorByEmail(email: string): Promise<string | null> {
   return items.length > 0 ? items[0].id : null;
 }
 
-/** Currency label of a Monthly board row, upper-cased ('' when unset). */
-export async function getMasterRowCurrency(itemId: string): Promise<string> {
+/** Currency (upper case) and Status (lower case) labels of a Monthly row. */
+export async function getMasterRowLabels(itemId: string): Promise<{ currency: string; status: string }> {
   const data = (await mondayRequest(
-    `query ($ids: [ID!]) { items(ids: $ids) { column_values(ids: ["${cols.currency()}"]) { text } } }`,
+    `query ($ids: [ID!]) { items(ids: $ids) { column_values(ids: ["${cols.currency()}", "${cols.status()}"]) { id text } } }`,
     { ids: [itemId] },
-  )) as { items: { column_values: { text: string | null }[] }[] };
-  return (data.items?.[0]?.column_values?.[0]?.text ?? '').trim().toUpperCase();
+  )) as { items: { column_values: { id: string; text: string | null }[] }[] };
+  const text = (id: string) => (data.items?.[0]?.column_values ?? []).find(c => c.id === id)?.text?.trim() ?? '';
+  return { currency: text(cols.currency()).toUpperCase(), status: text(cols.status()).toLowerCase() };
 }
 
 /** Monday date column format */

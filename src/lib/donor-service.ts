@@ -12,7 +12,7 @@ import {
   getOneTimeRowFields,
   archiveItem,
   findDonorByEmail,
-  getMasterRowCurrency,
+  getMasterRowLabels,
 } from './monday';
 import { convert, round2, platformLabel, singlePlatformLabel, ILS_RATES } from './currency';
 import { displayCutoff } from './display-window';
@@ -52,6 +52,14 @@ async function isHistorical(tx: NormalizedTransaction, isRecurring?: boolean): P
   const { last } = await getDonorDates(tx.email, isRecurring);
   return last !== null && dateString(tx.transactionDate) < last;
 }
+
+/**
+ * Only a charge from the last 45 days (one monthly cycle and a margin) says something
+ * about a donor's current status. Older ones (history load, email resolved late) must
+ * not turn an Inactive donor back to Active or Pending.
+ */
+const STATUS_MAX_AGE_DAYS = 45;
+const affectsStatus = (chargeDate: string) => Date.now() - Date.parse(chargeDate) <= STATUS_MAX_AGE_DAYS * 864e5;
 
 /** First/last succeeded donation dates, optionally scoped to recurring or one-time. */
 async function getDonorDates(email: string, isRecurring?: boolean): Promise<{ first: string | null; last: string | null }> {
@@ -203,8 +211,8 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
   const itemId = await findDonorByEmail(tx.email);
   if (!itemId) return null;
 
-  const label = await getMasterRowCurrency(itemId);
-  const currency = label in ILS_RATES ? label : tx.currency;
+  const labels = await getMasterRowLabels(itemId);
+  const currency = labels.currency in ILS_RATES ? labels.currency : tx.currency;
   const txDate = dateString(tx.transactionDate);
   await saveMasterDonor({
     email: tx.email,
@@ -216,7 +224,8 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
     currency,
     platform: tx.platform,
     agreementId: tx.agreementId,
-    status: 'active',
+    // Keep the row's own status; only a recent charge changes it
+    status: ['active', 'pending', 'inactive'].includes(labels.status) ? labels.status : 'active',
     historyTotal: String(await computeHistoryTotal(itemId, tx.email, currency)),
   });
   console.log(`[donor-service] Linked existing Monthly row ${itemId} (${currency}) for ${tx.email}`);
@@ -509,8 +518,9 @@ async function updateExistingDonor(
   today: string,
 ): Promise<void> {
   const historical = await isHistorical(tx, true);
+  const current = affectsStatus(today);
   await updateDonorItem(String(mondayItemId), {
-    ...(historical ? {} : { lastDonationDate: today, amount: tx.amount, status: 'Active' as const }),
+    ...(historical ? {} : { lastDonationDate: today, amount: tx.amount, ...(current ? { status: 'Active' as const } : {}) }),
     totalDonated: await getDonorTotal(tx.email, donorCurrency),
     platform: await getDonorPlatforms(tx.email),
   });
@@ -521,7 +531,7 @@ async function updateExistingDonor(
       .set({
         lastDonationDate: today,
         amount: tx.amount,
-        status: 'active',
+        ...(current ? { status: 'active' } : {}),
         updatedAt: new Date(),
       })
       .where(eq(donorMap.id, donorId));
@@ -554,7 +564,9 @@ export async function markDonorPendingByEmail(
     return;
   }
 
-  if (donor.status !== 'pending') {
+  if (failedDonation && !affectsStatus(failedDonation.date)) {
+    console.log(`[donor-service] Old failed charge of ${email} (${failedDonation.date}), status unchanged`);
+  } else if (donor.status !== 'pending') {
     try {
       await updateDonorItem(String(donor.mondayItemId), { status: 'Pending' });
     } catch (err: unknown) {
