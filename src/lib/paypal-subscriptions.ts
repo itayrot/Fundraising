@@ -88,7 +88,11 @@ export async function syncDonorStatus(
   subscriptionIds: string[],
   opts: { commit: boolean },
 ): Promise<SyncResult> {
-  const [donor] = await db.select().from(donorMap).where(eq(donorMap.email, email)).limit(1);
+  const [donor] = await db
+    .select()
+    .from(donorMap)
+    .where(and(eq(donorMap.email, email), eq(donorMap.isRecurring, true)))
+    .limit(1);
   if (!donor) return { email, outcome: 'skipped', reason: 'not in donor_map yet' };
   if (donor.platform !== 'paypal') return { email, outcome: 'skipped', reason: `donor platform is ${donor.platform}` };
 

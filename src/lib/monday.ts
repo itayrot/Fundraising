@@ -501,6 +501,67 @@ export async function listBoardItems(board: 'master' | 'oneTime'): Promise<Board
   return out;
 }
 
+export interface DonorRow {
+  id: string;
+  email: string;
+  currency: string;
+  totalDonated: string;
+  subitems: DonationSubitem[];
+}
+
+/** Every row of a board with its Total Donated and donation subitems. */
+export async function listDonorRows(board: 'master' | 'oneTime'): Promise<DonorRow[]> {
+  const isMaster = board === 'master';
+  const boardId = isMaster ? process.env.MONDAY_MASTER_BOARD_ID : process.env.MONDAY_BOARD_ONE_TIME;
+  const emailCol = isMaster ? cols.email() : oneTimeCols.email();
+  const currencyCol = isMaster ? cols.currency() : oneTimeCols.currency;
+  const totalCol = isMaster ? cols.totalDonated() : oneTimeCols.totalDonated();
+  if (!totalCol) throw new Error(`Total Donated column of the ${board} board is not configured`);
+  const sc = subitemCols[isMaster ? 'monthly' : 'oneTime'];
+  const fields = `
+    id
+    column_values(ids: ["${emailCol}", "${currencyCol}", "${totalCol}"]) { id text }
+    subitems { id name column_values(ids: ["${sc.date}", "${sc.amount}", "${sc.currency}", "${sc.status}"]) { id text } }
+  `;
+  type Values = { id: string; text: string | null }[];
+  type Page = {
+    cursor: string | null;
+    items: { id: string; column_values: Values; subitems: { id: string; name: string; column_values: Values }[] | null }[];
+  };
+  const text = (values: Values, id: string) => values.find(c => c.id === id)?.text ?? '';
+
+  const out: DonorRow[] = [];
+  const first = (await mondayRequest(
+    `query ($b: [ID!]) { boards(ids: $b) { items_page(limit: 50) { cursor items { ${fields} } } } }`,
+    { b: [boardId] },
+  )) as { boards: { items_page: Page }[] };
+  let page = first.boards[0].items_page;
+  for (;;) {
+    for (const it of page.items) {
+      out.push({
+        id: it.id,
+        email: text(it.column_values, emailCol).trim().toLowerCase(),
+        currency: text(it.column_values, currencyCol).trim().toUpperCase(),
+        totalDonated: text(it.column_values, totalCol),
+        subitems: (it.subitems ?? []).map(s => ({
+          id: s.id,
+          name: s.name,
+          date: text(s.column_values, sc.date),
+          amount: text(s.column_values, sc.amount),
+          currency: text(s.column_values, sc.currency),
+          status: text(s.column_values, sc.status),
+        })),
+      });
+    }
+    if (!page.cursor) return out;
+    const next = (await mondayRequest(
+      `query ($c: String!) { next_items_page(limit: 50, cursor: $c) { cursor items { ${fields} } } }`,
+      { c: page.cursor },
+    )) as { next_items_page: Page };
+    page = next.next_items_page;
+  }
+}
+
 function mapOneTimeStatusLabel(status: CreateDonorInput['status']): string | null {
   if (!status) return null;
   switch (status) {

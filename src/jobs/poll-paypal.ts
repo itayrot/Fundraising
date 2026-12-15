@@ -1,8 +1,9 @@
 import 'dotenv/config';
+import { readFileSync } from 'fs';
 import { eq, inArray } from 'drizzle-orm';
 import { db } from '../lib/db';
 import { transactions, syncState, donorMap } from '../db/schema';
-import { searchTransactions, classify } from '../lib/paypal';
+import { searchTransactions, classify, type PayPalTransactionDetail } from '../lib/paypal';
 import type { NormalizedTransaction } from '../types';
 
 /**
@@ -19,6 +20,8 @@ import type { NormalizedTransaction } from '../types';
  *   --days N             look back N days (default 3; overlaps the ~3h PayPal delay)
  *   --from YYYY-MM-DD    explicit range start (backfill)
  *   --to   YYYY-MM-DD    explicit range end (default: now)
+ *   --from-file PATH     read saved PayPal transactions ({ details: [...] }) instead of the
+ *                        API, which only goes 3 years back
  *   --skip-monday        save rows as already reconciled (monday_tx_item_id = 0),
  *                        so history is stored for stats without creating Monday items
  */
@@ -28,6 +31,7 @@ interface Options {
   start: Date;
   end: Date;
   skipMonday: boolean;
+  fromFile?: string;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -39,7 +43,7 @@ function parseArgs(argv: string[]): Options {
   const days = Number(get('--days') ?? 3);
   const start = get('--from') ? new Date(`${get('--from')}T00:00:00Z`) : new Date(end.getTime() - days * 864e5);
   if (isNaN(start.getTime()) || isNaN(end.getTime()) || start >= end) throw new Error('Invalid date range');
-  return { commit: argv.includes('--commit'), start, end, skipMonday: argv.includes('--skip-monday') };
+  return { commit: argv.includes('--commit'), start, end, skipMonday: argv.includes('--skip-monday'), fromFile: get('--from-file') };
 }
 
 const maskEmail = (e: string) => e.replace(/^(.).*?(@.*)$/, '$1***$2');
@@ -48,9 +52,11 @@ export async function runPollPayPal(opts: Options): Promise<{ fetched: number; s
   const mode = opts.commit ? 'COMMIT' : 'DRY RUN';
   console.log(`[poll-paypal] ${mode} ${opts.start.toISOString()} -> ${opts.end.toISOString()}${opts.skipMonday ? ' (skip Monday)' : ''}`);
 
-  let details;
+  let details: PayPalTransactionDetail[];
   try {
-    details = await searchTransactions(opts.start, opts.end);
+    details = opts.fromFile
+      ? JSON.parse(readFileSync(opts.fromFile, 'utf8')).details
+      : await searchTransactions(opts.start, opts.end);
   } catch (err) {
     console.error('[poll-paypal] Failed to fetch from PayPal:', err);
     if (opts.commit) await updateSyncState('poll-paypal', 'error', { error: String(err) });

@@ -1,9 +1,11 @@
 import 'dotenv/config';
-import { eq, and, or, ne, lt, isNull, isNotNull, not, like } from 'drizzle-orm';
+import { eq, and, isNull, isNotNull, not, like } from 'drizzle-orm';
 import { db } from '../lib/db';
 import { transactions, webhookLog, syncState, customerRegistry } from '../db/schema';
 import { upsertDonor, ensureDonorPending } from '../lib/donor-service';
 import { checkWebhookHealth } from '../lib/alert';
+import { withSyncLock } from '../lib/sync-lock';
+import { displayCutoff } from '../lib/display-window';
 import type { NormalizedTransaction, Currency, Platform } from '../types';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -24,53 +26,13 @@ const API_DELAY = 1500;
  *   - 0         = reconciled, no Monday item created (failed / one-time)
  *   - positive  = Monday item ID (recurring: donor item; one-time: N/A, stored as 0)
  */
-const LOCK_OPERATION = 'reconcile-lock';
-// A running reconcile refreshes the lock every minute (heartbeat), so a long PayPal
-// history load keeps it. A lock not refreshed for this long belongs to a dead
-// process. (Kept above the ~1h the one-off merge script holds it without a heartbeat.)
-const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
-const LOCK_HEARTBEAT_MS = 60 * 1000;
-
-/** Prevents two reconcile runs (cron every 10 minutes) from processing the same rows. */
-async function acquireLock(): Promise<boolean> {
-  await db
-    .insert(syncState)
-    .values({ operation: LOCK_OPERATION, status: 'idle', lastRun: new Date(0) })
-    .onConflictDoNothing({ target: syncState.operation });
-  const taken = await db
-    .update(syncState)
-    .set({ status: 'running', lastRun: new Date(), details: { pid: process.pid } })
-    .where(
-      and(
-        eq(syncState.operation, LOCK_OPERATION),
-        or(ne(syncState.status, 'running'), lt(syncState.lastRun, new Date(Date.now() - LOCK_STALE_MS))),
-      ),
-    )
-    .returning({ id: syncState.id });
-  return taken.length > 0;
-}
-
-async function releaseLock(): Promise<void> {
-  await db.update(syncState).set({ status: 'idle' }).where(eq(syncState.operation, LOCK_OPERATION));
-}
-
 export async function runReconcileDonors(): Promise<{ processed: number; errors: number }> {
-  if (!(await acquireLock())) {
+  const result = await withSyncLock(reconcileUnlocked);
+  if (!result) {
     console.log('[reconcile] Another reconcile run is still in progress - skipping');
     return { processed: 0, errors: 0 };
   }
-  const heartbeat = setInterval(() => {
-    db.update(syncState)
-      .set({ lastRun: new Date() })
-      .where(and(eq(syncState.operation, LOCK_OPERATION), eq(syncState.status, 'running')))
-      .catch(err => console.error('[reconcile] Lock heartbeat failed:', err));
-  }, LOCK_HEARTBEAT_MS);
-  try {
-    return await reconcileUnlocked();
-  } finally {
-    clearInterval(heartbeat);
-    await releaseLock();
-  }
+  return result;
 }
 
 async function reconcileUnlocked(): Promise<{
@@ -95,8 +57,26 @@ async function reconcileUnlocked(): Promise<{
 
   console.log(`[reconcile] Found ${succeeded.length} unreconciled succeeded transaction(s)`);
 
-  for (const tx of succeeded) {
+  // Last pending donation per donor (any kind / recurring), see the skip below
+  const cutoff = displayCutoff();
+  const lastPending = new Map<string, number>();
+  succeeded.forEach((t, i) => {
+    lastPending.set(t.email, i);
+    if (t.isRecurring) lastPending.set(`${t.email} recurring`, i);
+  });
+
+  for (const [index, tx] of succeeded.entries()) {
     try {
+      // PayPal history older than the Monday window gets no subitem. When the same
+      // donor has a later donation in this run, that one updates the row and its
+      // Total Donated (which counts this one too), so Monday is not called here.
+      const coveredBy = lastPending.get(tx.isRecurring ? `${tx.email} recurring` : tx.email) ?? index;
+      if (tx.platform === 'paypal' && coveredBy > index && tx.transactionDate < new Date(`${cutoff}T00:00:00Z`)) {
+        await db.update(transactions).set({ mondayTxItemId: 0 }).where(eq(transactions.id, tx.id));
+        processed++;
+        continue;
+      }
+
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
 

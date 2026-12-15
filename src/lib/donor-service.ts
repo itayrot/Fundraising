@@ -1,4 +1,4 @@
-import { eq, min, max, and } from 'drizzle-orm';
+import { eq, min, max, and, isNotNull } from 'drizzle-orm';
 import { db } from './db';
 import { donorMap, transactions } from '../db/schema';
 import {
@@ -15,6 +15,7 @@ import {
   getMasterRowCurrency,
 } from './monday';
 import { convert, round2, platformLabel, singlePlatformLabel, ILS_RATES } from './currency';
+import { displayCutoff } from './display-window';
 import type { NormalizedTransaction } from '../types';
 
 /**
@@ -37,6 +38,20 @@ const kindLabel = (tx: Pick<NormalizedTransaction, 'platform' | 'isRecurring'>) 
 
 const subitemStatus = (status: NormalizedTransaction['status']) =>
   status === 'succeeded' ? 'Succeeded' : status === 'failed' ? 'Failed' : 'Refunded';
+
+/** Logs a donation under its donor's row, unless it is older than what Monday shows. */
+async function logDonation(rowId: string, donation: Parameters<typeof createDonationSubitem>[1]): Promise<void> {
+  if (donation.date >= displayCutoff()) await createDonationSubitem(rowId, donation);
+}
+
+/**
+ * True when the donor has a newer succeeded donation, so this one (e.g. loaded from
+ * history) must not overwrite the row's latest date, amount and status.
+ */
+async function isHistorical(tx: NormalizedTransaction, isRecurring?: boolean): Promise<boolean> {
+  const { last } = await getDonorDates(tx.email, isRecurring);
+  return last !== null && dateString(tx.transactionDate) < last;
+}
 
 /** First/last succeeded donation dates, optionally scoped to recurring or one-time. */
 async function getDonorDates(email: string, isRecurring?: boolean): Promise<{ first: string | null; last: string | null }> {
@@ -67,7 +82,7 @@ export async function getDonorTotal(email: string, currency: string): Promise<nu
   const [donor] = await db
     .select({ historyTotal: donorMap.historyTotal, currency: donorMap.currency })
     .from(donorMap)
-    .where(eq(donorMap.email, email))
+    .where(and(eq(donorMap.email, email), isNotNull(donorMap.historyTotal)))
     .limit(1);
   const history = donor?.historyTotal ? convert(Number(donor.historyTotal), donor.currency, currency) : 0;
   return round2(total + history);
@@ -127,17 +142,20 @@ async function alreadyImported(rowId: string, tx: NormalizedTransaction): Promis
 }
 
 /**
- * Sum of a Monthly row's imported subitems that match no transaction in the DB
- * (Hyp or PayPal), in `currency`. Run after the PayPal history is in `transactions`.
+ * Sum of a Monthly row's imported subitems that are in no transaction in the DB (Hyp or
+ * PayPal), in `currency`. A subitem with the month and amount of a DB donation is a copy
+ * of it, not extra history. Run after the PayPal history is in `transactions`.
  */
 export async function computeHistoryTotal(rowId: string, email: string, currency: string): Promise<number> {
   const pool = await loadImportedSubitems(rowId, email);
-  const paypal = await db
+  const known = await db
     .select({ date: transactions.transactionDate, amount: transactions.amount })
     .from(transactions)
-    .where(and(eq(transactions.email, email), eq(transactions.platform, 'paypal'), eq(transactions.status, 'succeeded')));
-  for (const p of paypal) takeMatch(pool, dateString(p.date).slice(0, 7), Number(p.amount));
-  return round2(pool.reduce((sum, p) => sum + convert(p.amount, p.currency in ILS_RATES ? p.currency : currency, currency), 0));
+    .where(and(eq(transactions.email, email), eq(transactions.status, 'succeeded')));
+  const history = pool.filter(
+    p => !known.some(k => dateString(k.date).slice(0, 7) === p.month && Math.abs(Number(k.amount) - p.amount) < 0.01),
+  );
+  return round2(history.reduce((sum, p) => sum + convert(p.amount, p.currency in ILS_RATES ? p.currency : currency, currency), 0));
 }
 
 /** "Hyp", "PayPal" or "Hyp + PayPal" based on all of the donor's transactions. */
@@ -149,19 +167,38 @@ export async function getDonorPlatforms(email: string): Promise<string> {
   return platformLabel(rows.map(r => r.platform));
 }
 
+/**
+ * The donor's Monthly row. donor_map also holds old entries of one-time donors
+ * (isRecurring = false); those point at One-time board rows, not at a Monthly row.
+ */
 async function getMasterDonor(email: string) {
-  const [donor] = await db.select().from(donorMap).where(eq(donorMap.email, email)).limit(1);
+  const [donor] = await db
+    .select()
+    .from(donorMap)
+    .where(and(eq(donorMap.email, email), eq(donorMap.isRecurring, true)))
+    .limit(1);
   return donor ?? null;
 }
 
+/** Saves a donor's Monthly row, taking over the donor's old one-time entry if there is one. */
+async function saveMasterDonor(values: typeof donorMap.$inferInsert): Promise<void> {
+  const replaced = await db
+    .update(donorMap)
+    .set({ ...values, isRecurring: true, updatedAt: new Date() })
+    .where(and(eq(donorMap.email, values.email), eq(donorMap.isRecurring, false)))
+    .returning({ id: donorMap.id });
+  // Plain insert: production donor_map has no unique index on email, and the sync
+  // lock keeps this single-writer (callers checked the email just before).
+  if (replaced.length === 0) await db.insert(donorMap).values({ ...values, isRecurring: true });
+}
+
 /**
- * PayPal donors may already have a Monthly row that was added by hand before this
- * integration, so it is not in donor_map. Link that row instead of creating a
- * second one. Hyp keeps its existing behaviour.
+ * The donor may already have a Monthly row that is not in donor_map (e.g. added by
+ * hand before this integration). Link that row instead of creating a second one.
  */
 async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
   const donor = await getMasterDonor(tx.email);
-  if (donor || tx.platform !== 'paypal') return donor;
+  if (donor) return donor;
 
   const itemId = await findDonorByEmail(tx.email);
   if (!itemId) return null;
@@ -169,34 +206,28 @@ async function findOrAdoptMasterDonor(tx: NormalizedTransaction) {
   const label = await getMasterRowCurrency(itemId);
   const currency = label in ILS_RATES ? label : tx.currency;
   const txDate = dateString(tx.transactionDate);
-  // Plain insert: production donor_map has no unique index on email, and the
-  // reconcile lock keeps this single-writer (the email was just checked above).
-  await db
-    .insert(donorMap)
-    .values({
-      email: tx.email,
-      name: tx.name || null,
-      mondayItemId: Number(itemId),
-      firstDonationDate: txDate,
-      lastDonationDate: txDate,
-      amount: tx.amount,
-      currency,
-      platform: 'paypal',
-      isRecurring: true,
-      agreementId: tx.agreementId,
-      status: 'active',
-      historyTotal: String(await computeHistoryTotal(itemId, tx.email, currency)),
-    });
+  await saveMasterDonor({
+    email: tx.email,
+    name: tx.name || null,
+    mondayItemId: Number(itemId),
+    firstDonationDate: txDate,
+    lastDonationDate: txDate,
+    amount: tx.amount,
+    currency,
+    platform: tx.platform,
+    agreementId: tx.agreementId,
+    status: 'active',
+    historyTotal: String(await computeHistoryTotal(itemId, tx.email, currency)),
+  });
   console.log(`[donor-service] Linked existing Monthly row ${itemId} (${currency}) for ${tx.email}`);
   return getMasterDonor(tx.email);
 }
 
 /**
- * donor_map points at a Monthly row that no longer exists. For PayPal donors, if the
- * board has another row with this email, point donor_map at it. Returns the row id or null.
+ * donor_map points at a Monthly row that no longer exists. If the board has another
+ * row with this email, point donor_map at it. Returns the row id or null.
  */
 async function relinkMasterRow(donorId: number, staleItemId: number, tx: NormalizedTransaction): Promise<number | null> {
-  if (tx.platform !== 'paypal') return null;
   const itemId = await findDonorByEmail(tx.email);
   if (!itemId || Number(itemId) === staleItemId) return null;
   await db.update(donorMap).set({ mondayItemId: Number(itemId), updatedAt: new Date() }).where(eq(donorMap.id, donorId));
@@ -218,7 +249,7 @@ async function findOneTimeRow(email: string): Promise<string | null> {
 
 const isDeletedItemError = (err: unknown) => {
   const msg = err instanceof Error ? err.message : '';
-  return msg.includes('inactive') || msg.includes('inactiveItems');
+  return /inactive|non-active|NOT_ACTIVE|Item not found/.test(msg);
 };
 
 export async function upsertDonor(tx: NormalizedTransaction): Promise<number> {
@@ -301,15 +332,23 @@ async function upsertOneTimeDonor(tx: NormalizedTransaction, txDate: string): Pr
     console.log(`[donor-service] Created one-time donor item for ${tx.email} (Monday item ${parentItemId})`);
   }
 
-  await updateOneTimeParentItem(parentItemId, {
-    date: txDate,
-    amount: tx.amount,
-    currency: tx.currency,
-    totalDonated: await getDonorTotal(tx.email, tx.currency),
-    platform: await getDonorPlatforms(tx.email),
-  });
+  if (await isHistorical(tx)) {
+    const rowCurrency = (await getOneTimeRowFields(parentItemId)).currency.trim().toUpperCase();
+    await updateOneTimeParentItem(parentItemId, {
+      totalDonated: await getDonorTotal(tx.email, rowCurrency in ILS_RATES ? rowCurrency : tx.currency),
+      platform: await getDonorPlatforms(tx.email),
+    });
+  } else {
+    await updateOneTimeParentItem(parentItemId, {
+      date: txDate,
+      amount: tx.amount,
+      currency: tx.currency,
+      totalDonated: await getDonorTotal(tx.email, tx.currency),
+      platform: await getDonorPlatforms(tx.email),
+    });
+  }
 
-  await createDonationSubitem(parentItemId, {
+  await logDonation(parentItemId, {
     date: txDate,
     amount: tx.amount,
     currency: tx.currency,
@@ -332,7 +371,7 @@ async function addOneTimeToMaster(
     totalDonated: await getDonorTotal(tx.email, master.currency),
     platform: await getDonorPlatforms(tx.email),
   });
-  await createDonationSubitem(itemId, {
+  await logDonation(itemId, {
     date: txDate,
     amount: tx.amount,
     currency: tx.currency,
@@ -404,7 +443,7 @@ async function createNewDonor(
     totalDonated: await getDonorTotal(tx.email, tx.currency),
   });
 
-  await db.insert(donorMap).values({
+  await saveMasterDonor({
     email: tx.email,
     name: tx.name || null,
     mondayItemId: Number(mondayItemId),
@@ -413,7 +452,6 @@ async function createNewDonor(
     amount: tx.amount,
     currency: tx.currency,
     platform: tx.platform,
-    isRecurring: tx.isRecurring,
     agreementId: tx.agreementId,
     status: mondayBoardStatus === 'Pending' ? 'pending' : 'active',
   });
@@ -422,7 +460,7 @@ async function createNewDonor(
   await moveOneTimeRowsToMaster(tx.email, String(mondayItemId));
 
   // Log this donation as a subitem in the donor's history
-  await createDonationSubitem(mondayItemId, {
+  await logDonation(mondayItemId, {
     date: today,
     amount: tx.amount,
     currency: tx.currency,
@@ -470,26 +508,27 @@ async function updateExistingDonor(
   tx: NormalizedTransaction,
   today: string,
 ): Promise<void> {
+  const historical = await isHistorical(tx, true);
   await updateDonorItem(String(mondayItemId), {
-    lastDonationDate: today,
-    amount: tx.amount,
-    status: 'Active',
+    ...(historical ? {} : { lastDonationDate: today, amount: tx.amount, status: 'Active' as const }),
     totalDonated: await getDonorTotal(tx.email, donorCurrency),
     platform: await getDonorPlatforms(tx.email),
   });
 
-  await db
-    .update(donorMap)
-    .set({
-      lastDonationDate: today,
-      amount: tx.amount,
-      status: 'active',
-      updatedAt: new Date(),
-    })
-    .where(eq(donorMap.id, donorId));
+  if (!historical) {
+    await db
+      .update(donorMap)
+      .set({
+        lastDonationDate: today,
+        amount: tx.amount,
+        status: 'active',
+        updatedAt: new Date(),
+      })
+      .where(eq(donorMap.id, donorId));
+  }
 
   // Log this donation as a new subitem in the donor's history
-  await createDonationSubitem(String(mondayItemId), {
+  await logDonation(String(mondayItemId), {
     date: today,
     amount: tx.amount,
     currency: tx.currency,
@@ -538,13 +577,18 @@ export async function markDonorPendingByEmail(
 
   // Always log the failed charge as a subitem
   if (failedDonation) {
-    await createDonationSubitem(String(donor.mondayItemId), {
-      date: failedDonation.date,
-      amount: failedDonation.amount,
-      currency: failedDonation.currency,
-      status: 'Failed',
-      kind: failedDonation.kind,
-    });
+    try {
+      await logDonation(String(donor.mondayItemId), {
+        date: failedDonation.date,
+        amount: failedDonation.amount,
+        currency: failedDonation.currency,
+        status: 'Failed',
+        kind: failedDonation.kind,
+      });
+    } catch (err: unknown) {
+      if (!isDeletedItemError(err)) throw err;
+      console.log(`[donor-service] Monday item ${donor.mondayItemId} deleted, failed charge of ${email} not logged`);
+    }
   }
 }
 
@@ -553,7 +597,7 @@ export async function markDonorPendingByEmail(
  * If no donor row exists (e.g. email only resolved after system went live), creates a Pending donor in Monday.
  */
 export async function ensureDonorPending(email: string, tx: NormalizedTransaction): Promise<void> {
-  const donor = await getMasterDonor(email);
+  const donor = await findOrAdoptMasterDonor({ ...tx, email });
 
   if (donor) {
     await markDonorPendingByEmail(email, {
