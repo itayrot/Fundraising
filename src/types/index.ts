@@ -1,6 +1,6 @@
 export type TransactionStatus = 'succeeded' | 'failed' | 'refunded';
 export type DonorStatus = 'active' | 'pending' | 'inactive';
-export type Currency = 'ILS' | 'USD' | 'EUR' | 'GBP';
+export type Currency = 'ILS' | 'USD' | 'EUR' | 'GBP' | 'CAD';
 export type Platform = 'hyp' | 'paypal' | 'cardcom';
 
 export interface NormalizedTransaction {
@@ -30,9 +30,11 @@ export interface CreateDonorInput {
   isRecurring: boolean;
   agreementId: string | null;
   /** Master recurring board status column */
-  mondayBoardStatus?: 'Active' | 'Pending';
+  mondayBoardStatus?: 'Active' | 'Pending' | 'Inactive';
   /** Sum of all succeeded transactions for this donor */
   totalDonated?: number;
+  /** "Hyp", "PayPal" or "Hyp + PayPal"; defaults to the transaction platform */
+  platformLabel?: string;
 }
 
 export interface UpdateDonorInput {
@@ -41,4 +43,6 @@ export interface UpdateDonorInput {
   status?: 'Active' | 'Pending' | 'Inactive';
   /** Sum of all succeeded transactions for this donor */
   totalDonated?: number;
+  /** "Hyp", "PayPal" or "Hyp + PayPal" */
+  platform?: string;
 }

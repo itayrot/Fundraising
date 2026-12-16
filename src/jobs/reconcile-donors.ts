@@ -4,10 +4,15 @@ import { db } from '../lib/db';
 import { transactions, webhookLog, syncState, customerRegistry } from '../db/schema';
 import { upsertDonor, ensureDonorPending } from '../lib/donor-service';
 import { checkWebhookHealth } from '../lib/alert';
+import { withSyncLock } from '../lib/sync-lock';
+import { MondayRateLimitError, preloadBoardEmails } from '../lib/monday';
+import { displayCutoff } from '../lib/display-window';
 import type { NormalizedTransaction, Currency, Platform } from '../types';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const API_DELAY = 1500;
+// Above this many pending donations (history load), read the boards' emails once up front
+const BULK_RUN = 200;
 
 /**
  * Reconciles unprocessed transactions against webhook_log to build donor_map
@@ -24,12 +29,23 @@ const API_DELAY = 1500;
  *   - 0         = reconciled, no Monday item created (failed / one-time)
  *   - positive  = Monday item ID (recurring: donor item; one-time: N/A, stored as 0)
  */
-export async function runReconcileDonors(): Promise<{
+export async function runReconcileDonors(): Promise<{ processed: number; errors: number }> {
+  const result = await withSyncLock(reconcileUnlocked);
+  if (!result) {
+    console.log('[reconcile] Another reconcile run is still in progress - skipping');
+    return { processed: 0, errors: 0 };
+  }
+  return result;
+}
+
+async function reconcileUnlocked(): Promise<{
   processed: number;
   errors: number;
 }> {
   let processed = 0;
   let errors = 0;
+  // Set when Monday refuses calls: the rest stays pending for a later run
+  let stopped = false;
 
   // ── 1. Succeeded transactions ────────────────────────────────────────────────
 
@@ -41,12 +57,33 @@ export async function runReconcileDonors(): Promise<{
         isNull(transactions.mondayTxItemId),
         eq(transactions.status, 'succeeded'),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${succeeded.length} unreconciled succeeded transaction(s)`);
 
-  for (const tx of succeeded) {
+  // Last pending donation per donor (any kind / recurring), see the skip below
+  const cutoff = displayCutoff();
+  const lastPending = new Map<string, number>();
+  succeeded.forEach((t, i) => {
+    lastPending.set(t.email, i);
+    if (t.isRecurring) lastPending.set(`${t.email} recurring`, i);
+  });
+
+  if (succeeded.length > BULK_RUN) await preloadBoardEmails();
+
+  for (const [index, tx] of succeeded.entries()) {
     try {
+      // PayPal history older than the Monday window gets no subitem. When the same
+      // donor has a later donation in this run, that one updates the row and its
+      // Total Donated (which counts this one too), so Monday is not called here.
+      const coveredBy = lastPending.get(tx.isRecurring ? `${tx.email} recurring` : tx.email) ?? index;
+      if (tx.platform === 'paypal' && coveredBy > index && tx.transactionDate < new Date(`${cutoff}T00:00:00Z`)) {
+        await db.update(transactions).set({ mondayTxItemId: 0 }).where(eq(transactions.id, tx.id));
+        processed++;
+        continue;
+      }
+
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
 
@@ -60,6 +97,11 @@ export async function runReconcileDonors(): Promise<{
       if (!resolvedEmail) {
         console.log(`[reconcile] Skipping ${tx.transactionId} - no real email found yet`);
         continue;
+      }
+
+      // Update email in DB BEFORE calling upsertDonor so getDonorStats sees this transaction
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
       }
 
       const normalized: NormalizedTransaction = {
@@ -80,7 +122,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: mondayItemId || 0, email: resolvedEmail })
+        .set({ mondayTxItemId: mondayItemId || 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Processed ${tx.transactionId} for ${resolvedEmail} (${tx.isRecurring ? 'recurring' : 'one-time'}, mondayItem=${mondayItemId})`);
@@ -89,6 +131,10 @@ export async function runReconcileDonors(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error processing ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
 
@@ -103,11 +149,12 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, true),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedRecurring.length} unreconciled failed recurring transaction(s)`);
 
-  for (const tx of failedRecurring) {
+  for (const tx of stopped ? [] : failedRecurring) {
     try {
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
@@ -122,6 +169,11 @@ export async function runReconcileDonors(): Promise<{
       if (!resolvedEmail) {
         console.log(`[reconcile] Skipping failed recurring ${tx.transactionId} - no real email found yet`);
         continue;
+      }
+
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
       }
 
       const normalized: NormalizedTransaction = {
@@ -142,7 +194,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Marked/Created Pending: ${resolvedEmail} (tx: ${tx.transactionId})`);
@@ -151,6 +203,10 @@ export async function runReconcileDonors(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error on failed recurring ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
 
@@ -165,11 +221,12 @@ export async function runReconcileDonors(): Promise<{
         eq(transactions.status, 'failed'),
         eq(transactions.isRecurring, false),
       ),
-    );
+    )
+    .orderBy(transactions.transactionDate);
 
   console.log(`[reconcile] Found ${failedOneTime.length} unreconciled failed one-time transaction(s)`);
 
-  for (const tx of failedOneTime) {
+  for (const tx of stopped ? [] : failedOneTime) {
     try {
       const isSynthetic = tx.email.endsWith('@noemail.hyp');
       let resolvedEmail: string | null;
@@ -184,6 +241,11 @@ export async function runReconcileDonors(): Promise<{
       if (!resolvedEmail) {
         console.log(`[reconcile] Skipping failed one-time ${tx.transactionId} - no real email found yet`);
         continue;
+      }
+
+      // Update email in DB BEFORE processing so donor lookups are consistent
+      if (tx.email !== resolvedEmail) {
+        await db.update(transactions).set({ email: resolvedEmail }).where(eq(transactions.id, tx.id));
       }
 
       const normalized: NormalizedTransaction = {
@@ -204,7 +266,7 @@ export async function runReconcileDonors(): Promise<{
 
       await db
         .update(transactions)
-        .set({ mondayTxItemId: 0, email: resolvedEmail })
+        .set({ mondayTxItemId: 0 })
         .where(eq(transactions.id, tx.id));
 
       console.log(`[reconcile] Logged failed one-time in Monday: ${resolvedEmail} (tx: ${tx.transactionId})`);
@@ -213,8 +275,14 @@ export async function runReconcileDonors(): Promise<{
     } catch (err) {
       console.error(`[reconcile] Error on failed one-time ${tx.transactionId}:`, err);
       errors++;
+      if (err instanceof MondayRateLimitError) {
+        stopped = true;
+        break;
+      }
     }
   }
+
+  if (stopped) console.log('[reconcile] Monday refuses more calls, the rest stays pending for a later run');
 
   // ── 4. Webhook health check ──────────────────────────────────────────────────
 
