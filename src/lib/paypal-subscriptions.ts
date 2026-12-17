@@ -25,10 +25,22 @@ const MONDAY_LABEL: Record<DonorStatus, 'Active' | 'Pending' | 'Inactive'> = {
   inactive: 'Inactive',
 };
 
+/**
+ * failed_payments_count keeps counting an old failed charge even after later ones went
+ * through. The donor is paid up when the last payment covers the cycle before the next one.
+ * While a failed charge waits for PayPal's retry, next_billing_time stays in the past.
+ */
+function isPaidUp(s: PayPalSubscription): boolean {
+  const last = s.billing_info?.last_payment?.time;
+  const next = s.billing_info?.next_billing_time;
+  if (!last || !next || Date.now() - Date.parse(next) > 12 * 36e5) return false;
+  return Date.parse(next) - Date.parse(last) <= 33 * 864e5;
+}
+
 export function statusFromSubscription(s: PayPalSubscription): DonorStatus {
   switch (s.status) {
     case 'ACTIVE':
-      return (s.billing_info?.failed_payments_count ?? 0) > 0 ? 'pending' : 'active';
+      return (s.billing_info?.failed_payments_count ?? 0) > 0 && !isPaidUp(s) ? 'pending' : 'active';
     case 'CANCELLED':
     case 'EXPIRED':
       return 'inactive';
