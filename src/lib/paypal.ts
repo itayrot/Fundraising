@@ -120,7 +120,7 @@ export async function searchTransactions(start: Date, end: Date): Promise<PayPal
 export interface PayPalSubscription {
   id: string;
   status: 'APPROVAL_PENDING' | 'APPROVED' | 'ACTIVE' | 'SUSPENDED' | 'CANCELLED' | 'EXPIRED';
-  billing_info?: { failed_payments_count?: number; last_payment?: { time?: string } };
+  billing_info?: { failed_payments_count?: number; last_payment?: { time?: string }; next_billing_time?: string };
   subscriber?: { email_address?: string };
 }
 
