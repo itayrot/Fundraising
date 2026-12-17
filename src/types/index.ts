@@ -38,6 +38,7 @@ export interface CreateDonorInput {
 }
 
 export interface UpdateDonorInput {
+  email?: string;
   lastDonationDate?: string;
   amount?: string;
   status?: 'Active' | 'Pending' | 'Inactive';
