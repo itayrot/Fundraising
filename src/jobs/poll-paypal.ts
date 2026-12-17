@@ -4,6 +4,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { db } from '../lib/db';
 import { transactions, syncState, donorMap } from '../db/schema';
 import { searchTransactions, classify, type PayPalTransactionDetail } from '../lib/paypal';
+import { resolveSubscriberEmail } from '../lib/email-change';
 import type { NormalizedTransaction } from '../types';
 
 /**
@@ -95,9 +96,10 @@ export async function runPollPayPal(opts: Options): Promise<{ fetched: number; s
   let errors = 0;
   for (const tx of fresh) {
     try {
+      const email = await resolveSubscriberEmail(tx);
       await db.insert(transactions).values({
         transactionId: tx.transactionId,
-        email: tx.email,
+        email,
         name: tx.name || null,
         amount: tx.amount,
         currency: tx.currency,
@@ -109,7 +111,7 @@ export async function runPollPayPal(opts: Options): Promise<{ fetched: number; s
         rawPayload: tx.rawPayload,
         ...(opts.skipMonday ? { mondayTxItemId: 0 } : {}),
       }).onConflictDoNothing({ target: transactions.transactionId });
-      console.log(`[poll-paypal] Saved ${tx.transactionId} (${tx.isRecurring ? 'recurring' : 'one-time'}, ${tx.currency} ${tx.amount}, status=${tx.status}, email=${maskEmail(tx.email)})`);
+      console.log(`[poll-paypal] Saved ${tx.transactionId} (${tx.isRecurring ? 'recurring' : 'one-time'}, ${tx.currency} ${tx.amount}, status=${tx.status}, email=${maskEmail(email)})`);
       saved++;
     } catch (err) {
       console.error(`[poll-paypal] Error saving ${tx.transactionId}:`, err);

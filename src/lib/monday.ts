@@ -386,6 +386,9 @@ export async function updateOneTimeParentItem(
 export async function updateDonorItem(itemId: string, updates: UpdateDonorInput): Promise<void> {
   const columnValues: Record<string, unknown> = {};
 
+  if (updates.email) {
+    columnValues[cols.email()] = updates.email;
+  }
   if (updates.lastDonationDate) {
     columnValues[cols.lastDate()] = dateColVal(updates.lastDonationDate);
   }
